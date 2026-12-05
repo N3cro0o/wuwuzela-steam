@@ -3,3 +3,7 @@ data/
 options.json
 .venv/
 venv/
+steam.db
+reports/
+__pycache__/
+*.py[cod]

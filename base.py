@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 from pathlib import Path
 
@@ -119,17 +120,27 @@ def load_game_names():
 
 
 def read_reviews(path):
-    with open(path, encoding="utf-8") as f:
-        for line_number, line in enumerate(f, start=1):
-            if not line.strip():
-                continue
-            try:
-                response = json.loads(line)["response"]
-            except (json.JSONDecodeError, KeyError) as error:
-                print(f"WARNING: {path.name} line {line_number} skipped ({error}).")
-                continue
-            total = response.get("query_summary", {}).get("total_reviews")
-            yield response.get("reviews", []), total
+    content = path.read_text(encoding="utf-8")
+    try:
+        response = json.loads(content)["response"]
+    except (json.JSONDecodeError, KeyError, TypeError):
+        response = None
+
+    if isinstance(response, dict):
+        total = response.get("query_summary", {}).get("total_reviews")
+        yield response.get("reviews", []), total
+        return
+
+    for line_number, line in enumerate(content.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            response = json.loads(line)["response"]
+        except (json.JSONDecodeError, KeyError, TypeError) as error:
+            print(f"WARNING: {path.name} line {line_number} skipped ({error}).")
+            continue
+        total = response.get("query_summary", {}).get("total_reviews")
+        yield response.get("reviews", []), total
 
 
 def review_to_row(app_id, review):
@@ -143,9 +154,9 @@ def review_to_row(app_id, review):
 
 
 def main():
-    files = sorted(DATA_DIR.glob("*_cleaned.json"))
+    files = sorted(DATA_DIR.glob("*_cleaned*.json"))
     if not files:
-        print(f"No *_cleaned.json files in {DATA_DIR}. Nothing to do.")
+        print(f"No *_cleaned*.json files in {DATA_DIR}. Nothing to do.")
         return
 
     names = load_game_names()
@@ -154,11 +165,11 @@ def main():
     connection.executescript(SCHEMA)
 
     for path in files:
-        app_id_text = path.name.removesuffix("_cleaned.json")
-        if not app_id_text.isdigit():
+        match = re.match(r"^(\d+)", path.name)
+        if not match:
             print(f"WARNING: {path.name} skipped (file name does not start with an app id).")
             continue
-        app_id = int(app_id_text)
+        app_id = int(match.group(1))
 
         if app_id not in names:
             print(f"WARNING: {app_id} is missing in {GAMES_FILE.name}, using the app id as name.")
