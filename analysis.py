@@ -829,6 +829,7 @@ def export_review_results(connection, app_id, model_name, language):
         emotion_csv_output, index=False, encoding="utf-8-sig"
     )
 
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
     from openpyxl.styles import Alignment, Font, PatternFill
 
     excel_reviews = reviews.copy()
@@ -847,6 +848,10 @@ def export_review_results(connection, app_id, model_name, language):
     excel_reviews["timestamp_created"] = excel_reviews["timestamp_created"].dt.strftime(
         "%Y-%m-%d %H:%M:%S UTC"
     )
+    for column in excel_reviews.select_dtypes(include="object").columns:
+        excel_reviews[column] = excel_reviews[column].map(
+            lambda value: ILLEGAL_CHARACTERS_RE.sub(" ", value) if isinstance(value, str) else value
+        )
     xlsx_output = REPORTS_DIR / f"{app_id}-sentiment-reviews.xlsx"
     with pd.ExcelWriter(xlsx_output, engine="openpyxl") as writer:
         excel_reviews.to_excel(writer, sheet_name="Reviews", index=False)
