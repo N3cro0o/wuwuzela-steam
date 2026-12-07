@@ -1,4 +1,5 @@
 import argparse
+import math
 import re
 import sqlite3
 from datetime import datetime, timezone
@@ -18,6 +19,7 @@ DEFAULT_EMOTION_MODEL = "SamLowe/roberta-base-go_emotions"
 REPORTS_DIR = base.PROJECT_DIR / "reports"
 MODEL_LABELS = ("negative", "neutral", "positive")
 IRONY_LABELS = ("non_irony", "irony")
+CHUNK_MAX_TOKENS = 500
 PLAYTIME_BIN_EDGES = [0, 1, 10, 50, 100, 500, float("inf")]
 PLAYTIME_GROUP_LABELS = ["<1 h", "1–10 h", "10–50 h", "50–100 h", "100–500 h", "500+ h"]
 ANALYSIS_SCHEMA = """
@@ -106,17 +108,57 @@ def create_model(model_name):
     return tokenizer, model, label_indices, device
 
 
+def split_into_chunks(texts, tokenizer, max_tokens=CHUNK_MAX_TOKENS):
+    chunks = []
+    for text_index, text in enumerate(texts):
+        ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+        chunk_count = max(1, math.ceil(len(ids) / max_tokens))
+        if chunk_count == 1:
+            chunks.append((text_index, text, len(ids)))
+            continue
+        chunk_size = math.ceil(len(ids) / chunk_count)
+        for k in range(chunk_count):
+            part = ids[k * chunk_size : (k + 1) * chunk_size]
+            chunks.append((text_index, tokenizer.decode(part), len(part)))
+    return chunks
+
+
+def chunked_probabilities(texts, tokenizer, model, device, activation, batch_size):
+    chunks = split_into_chunks(texts, tokenizer)
+    order = sorted(range(len(chunks)), key=lambda j: chunks[j][2])
+    sums = [None] * len(texts)
+    weights = [0] * len(texts)
+    for start in range(0, len(order), batch_size):
+        batch_indices = order[start : start + batch_size]
+        inputs = tokenizer(
+            [chunks[j][1] for j in batch_indices],
+            padding=True,
+            truncation=True,
+            max_length=512,
+            return_tensors="pt",
+        )
+        inputs = {key: value.to(device) for key, value in inputs.items()}
+        with torch.inference_mode():
+            probabilities = activation(model(**inputs).logits).cpu()
+        for j, row in zip(batch_indices, probabilities):
+            text_index, _, token_count = chunks[j]
+            weight = max(token_count, 1)
+            weighted = row * weight
+            sums[text_index] = (
+                weighted if sums[text_index] is None else sums[text_index] + weighted
+            )
+            weights[text_index] += weight
+    return [total / weight for total, weight in zip(sums, weights)]
+
+
+def softmax_last_dim(logits):
+    return torch.softmax(logits, dim=-1)
+
+
 def predict_batch(texts, tokenizer, model, label_indices, device):
-    inputs = tokenizer(
-        texts,
-        padding=True,
-        truncation=True,
-        max_length=512,
-        return_tensors="pt",
+    probabilities = chunked_probabilities(
+        texts, tokenizer, model, device, softmax_last_dim, len(texts)
     )
-    inputs = {key: value.to(device) for key, value in inputs.items()}
-    with torch.inference_mode():
-        probabilities = torch.softmax(model(**inputs).logits, dim=-1).cpu()
 
     results = []
     for row in probabilities:
@@ -260,16 +302,9 @@ def predict_irony_batch(texts, tokenizer, model, label_indices, device):
         ]
         normalized_texts.append(" ".join(words))
 
-    inputs = tokenizer(
-        normalized_texts,
-        padding=True,
-        truncation=True,
-        max_length=512,
-        return_tensors="pt",
+    probabilities = chunked_probabilities(
+        normalized_texts, tokenizer, model, device, softmax_last_dim, len(texts)
     )
-    inputs = {key: value.to(device) for key, value in inputs.items()}
-    with torch.inference_mode():
-        probabilities = torch.softmax(model(**inputs).logits, dim=-1).cpu()
 
     predictions = []
     for row in probabilities:
@@ -424,16 +459,9 @@ def create_emotion_model(model_name):
 
 
 def predict_emotion_batch(texts, tokenizer, model, emotion_labels, device):
-    inputs = tokenizer(
-        texts,
-        padding=True,
-        truncation=True,
-        max_length=512,
-        return_tensors="pt",
+    probabilities = chunked_probabilities(
+        texts, tokenizer, model, device, torch.sigmoid, len(texts)
     )
-    inputs = {key: value.to(device) for key, value in inputs.items()}
-    with torch.inference_mode():
-        probabilities = torch.sigmoid(model(**inputs).logits).cpu()
 
     return [
         {
@@ -804,13 +832,25 @@ def export_review_results(connection, app_id, model_name, language):
     from openpyxl.styles import Alignment, Font, PatternFill
 
     excel_reviews = reviews.copy()
+    emotion_meta = emotion_scores.drop_duplicates("recommendationid")[
+        ["recommendationid", "playtime_at_review", "sentiment_label",
+         "voted_up", "playtime_hours"]
+    ]
+    emotion_wide = emotion_scores.pivot(
+        index="recommendationid", columns="emotion", values="probability"
+    ).reset_index()
+    emotion_wide.columns.name = None
+    emotion_excel = emotion_meta.merge(emotion_wide, on="recommendationid")
+    emotion_names = [
+        column for column in emotion_wide.columns if column != "recommendationid"
+    ]
     excel_reviews["timestamp_created"] = excel_reviews["timestamp_created"].dt.strftime(
         "%Y-%m-%d %H:%M:%S UTC"
     )
     xlsx_output = REPORTS_DIR / f"{app_id}-sentiment-reviews.xlsx"
     with pd.ExcelWriter(xlsx_output, engine="openpyxl") as writer:
         excel_reviews.to_excel(writer, sheet_name="Reviews", index=False)
-        emotion_scores.to_excel(writer, sheet_name="Emotion scores", index=False)
+        emotion_excel.to_excel(writer, sheet_name="Emotion scores", index=False)
         worksheet = writer.sheets["Reviews"]
         worksheet.freeze_panes = "A2"
         worksheet.auto_filter.ref = worksheet.dimensions
@@ -896,9 +936,8 @@ def export_review_results(connection, app_id, model_name, language):
             "playtime_at_review": 20,
             "sentiment_label": 18,
             "voted_up": 12,
-            "emotion": 20,
-            "probability": 16,
             "playtime_hours": 16,
+            **{name: 14 for name in emotion_names},
         }
         emotion_columns = {
             cell.value: cell.column for cell in emotion_worksheet[1]
@@ -916,7 +955,7 @@ def export_review_results(connection, app_id, model_name, language):
             emotion_worksheet.cell(
                 row_number, emotion_columns["recommendationid"]
             ).number_format = "0"
-            for name in ("probability", "playtime_hours"):
+            for name in ("playtime_hours", *emotion_names):
                 emotion_worksheet.cell(
                     row_number, emotion_columns[name]
                 ).number_format = "0.0000"
